@@ -34,7 +34,7 @@ let settings = {
     ...t,
     ...(stored.tracks || []).find(x => x.id === t.id)
   }));
-let level = 1,
+let level = window.lyapaInitialLevel || 1,
   source = 'Все',
   likesSource = 'Все',
   query = '',
@@ -147,6 +147,7 @@ function setLevel(n) {
   render();
   nativeMessage({
     action: 'level',
+    ...(n === 0 && window.lyapaNative ? {snapshot: snapshotUI()} : {}),
     level
   }).catch(() => {})
 }
@@ -202,22 +203,75 @@ function upsert(t) {
   }
   return existing
 }
+function playbackQueue() {
+  const ids = [...queue];
+  if (view === 'Моя волна') {
+    for (const t of candidates()) if (!ids.includes(t.id) && t.id !== current.id) ids.push(t.id)
+  }
+  return ids.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({...t, providerId: String(t.providerId)}))
+}
+function snapshotUI() {
+  return {tracks, queue, history, source, likesSource, query, view, searchResults,
+    nextTrackId, remoteIds: [...remoteIds], waveSeed}
+}
+let nativeTime = 0, nativeDuration = 0, lastPlaybackError = '', applyingNativeState = false;
+function nativePlaybackState(state) {
+  applyingNativeState = true;
+  const before = [current.id, paused, loadingTrack, queue.join(',')].join('|');
+  if (state.track && state.track.id) {
+    current = tracks.find(t => t.id === state.track.id) || state.track;
+    if (!tracks.some(t => t.id === current.id)) tracks.push(current)
+  }
+  queue = (state.queue || []).map(t => {
+    if (!tracks.some(x => x.id === t.id)) tracks.push(t);
+    return t.id
+  });
+  paused = state.paused;
+  loadingTrack = state.loading;
+  nativeTime = state.time || 0;
+  nativeDuration = state.duration || current.duration || 0;
+  if (before !== [current.id, paused, loadingTrack, queue.join(',')].join('|')) render();
+  updateTime(nativeTime, nativeDuration);
+  if (state.error && state.error !== lastPlaybackError) toast(state.error);
+  lastPlaybackError = state.error || '';
+  applyingNativeState = false
+}
+function updateTime(position, duration) {
+  const time = document.getElementById('elapsed'), total = document.getElementById('duration'), bar = document.getElementById('position');
+  if (time) time.textContent = formatTime(position);
+  if (total) total.textContent = formatTime(duration);
+  if (bar) bar.style.width = (duration ? Math.min(100, 100 * position / duration) : 0) + '%'
+}
+function seekTrack(ratio) {
+  const seconds = Math.max(0, Math.min(1, ratio)) * (window.lyapaNative ? nativeDuration : audio.duration);
+  if (!Number.isFinite(seconds)) return;
+  if (window.lyapaNative) nativeMessage({action:'playback', command:'seek', time:seconds}).catch(() => {});
+  else audio.currentTime = seconds
+}
+
 async function play(id) {
   const selected = tracks.find(t => t.id === id);
   if (!selected) return;
   if (current.id && current.id !== id) history.push(current.id);
-  audio.pause();
+  if (!window.lyapaNative) audio.pause();
   current = selected;
   queue = queue.filter(x => x !== id);
   paused = true;
   loadingTrack = true;
   render();
-  audio.src = selected.provider === 'local' ? '/api/media/local?id=' + encodeURIComponent(selected.providerId) + '&key=' + encodeURIComponent(window.MUZYCHKA_KEY || '') : '/api/media/yandex?id=' + encodeURIComponent(selected.providerId) + '&key=' + encodeURIComponent(window.MUZYCHKA_KEY || '');
+  if (window.lyapaNative) {
+    try {
+      await nativeMessage({action:'playback', command:'play', track:{...selected, providerId:String(selected.providerId)}, queue:playbackQueue()})
+    } catch (e) { loadingTrack=false; render(); toast('Не удалось связаться с плеером') }
+    return
+  }
   try {
+    const stream = await api('/api/playback/resolve?provider=' + encodeURIComponent(selected.provider) + '&id=' + encodeURIComponent(selected.providerId));
+    audio.src = stream.url;
     await audio.play();
     paused = false
   } catch (e) {
-    toast('Не удалось воспроизвести. Проверьте подключение и доступность трека.')
+    toast(e.message || 'Не удалось воспроизвести. Проверьте подключение и доступность трека.')
   } finally {
     loadingTrack = false;
     render()
@@ -225,6 +279,7 @@ async function play(id) {
 }
 async function togglePlayback() {
   if (!current.id) return;
+  if (window.lyapaNative) { await nativeMessage({action:'playback',command:'toggle'}); return }
   if (audio.paused) {
     try {
       await audio.play();
@@ -270,14 +325,7 @@ audio.addEventListener('ended', () => {
   paused = true;
   next()
 });
-audio.addEventListener('timeupdate', () => {
-  const time = document.getElementById('elapsed'),
-    total = document.getElementById('duration'),
-    bar = document.getElementById('position');
-  if (time) time.textContent = formatTime(audio.currentTime);
-  if (total) total.textContent = formatTime(audio.duration);
-  if (bar) bar.style.width = (Number.isFinite(audio.duration) && audio.duration ? 100 * audio.currentTime / audio.duration : 0) + '%'
-});
+audio.addEventListener('timeupdate', () => updateTime(audio.currentTime, audio.duration));
 
 function formatTime(n) {
   if (!Number.isFinite(n)) return '0:00';
@@ -356,6 +404,7 @@ function candidates() {
 }
 
 function next() {
+  if (window.lyapaNative) { nativeMessage({action:'playback',command:'next'}).catch(()=>{}); return }
   if (queue.length) {
     play(queue[0]);
     return
@@ -366,6 +415,7 @@ function next() {
 }
 
 function prev() {
+  if (window.lyapaNative) { nativeMessage({action:'playback',command:'previous'}).catch(()=>{}); return }
   const id = history.pop();
   if (id) {
     queue.unshift(current.id);
@@ -422,7 +472,9 @@ function heart(t) {
 }
 
 function playing() {
-  return `<div class="playing"><div><div class="track">${esc(current.title)}</div><div class="muted">${esc(current.artist)}${current.artist?' · ':''}${current.source}</div></div><div class="controls">${heart(current)}<button aria-label="Предыдущий трек" onclick="prev()">${icon('prev')}</button><button class="primary" aria-label="${paused?'Играть':'Пауза'}" onclick="togglePlayback()">${icon(loadingTrack?'refresh':paused?'play':'pause')}</button><button aria-label="Следующий трек" onclick="next()">${icon('next')}</button><button class="${queueOpen?'queue-active':''}" aria-label="Очередь" aria-expanded="${queueOpen}" title="Очередь" onclick="queueOpen=!queueOpen;render()">${icon('queue')}</button></div><div class="progress" onclick="if(audio.duration)audio.currentTime=(event.offsetX/this.clientWidth)*audio.duration"><span id="position" style="width:${audio.duration?100*audio.currentTime/audio.duration:0}%"></span></div><div class="time"><span id="elapsed">${formatTime(audio.currentTime)}</span><span id="duration">${formatTime(audio.duration)}</span></div></div>`
+  const position = window.lyapaNative ? nativeTime : audio.currentTime;
+  const duration = window.lyapaNative ? nativeDuration : audio.duration;
+  return `<div class="playing"><div><div class="track">${esc(current.title)}</div><div class="muted">${esc(current.artist)}${current.artist?' · ':''}${current.source}</div></div><div class="controls">${heart(current)}<button aria-label="Предыдущий трек" onclick="prev()">${icon('prev')}</button><button class="primary" aria-label="${paused?'Играть':'Пауза'}" onclick="togglePlayback()">${icon(loadingTrack?'refresh':paused?'play':'pause')}</button><button aria-label="Следующий трек" onclick="next()">${icon('next')}</button><button class="${queueOpen?'queue-active':''}" aria-label="Очередь" aria-expanded="${queueOpen}" title="Очередь" onclick="queueOpen=!queueOpen;render()">${icon('queue')}</button></div><div class="progress" onclick="seekTrack(event.offsetX/this.clientWidth)"><span id="position" style="width:${duration?100*position/duration:0}%"></span></div><div class="time"><span id="elapsed">${formatTime(position)}</span><span id="duration">${formatTime(duration)}</span></div></div>`
 }
 
 function sources() {
@@ -440,7 +492,7 @@ function list() {
 }
 
 function searchArea() {
-  return `<nav class="collection-tabs" aria-label="Раздел">${[['Поиск','Поиск'],['Моя волна','Моя волна'],['Лайкнутые','Лайкнутые']].map(([v,t])=>`<button class="${view===v?'active':''} ${v==='Лайкнутые'?'liked-collection':''}" aria-pressed="${view===v}" onclick="chooseView('${v}')">${v==='Лайкнутые'?icon('heart'):v==='Моя волна'?icon('wave'):''}${t}</button>`).join('')}</nav><div class="search"><input id="search" aria-label="Поиск" placeholder="${view==='Лайкнутые'?'Поиск в лайкнутых':'Трек, исполнитель или ссылка'}" value="${esc(query)}" oninput="onSearch(this.value)"></div>${sources()}<div class="list" id="list">${list()}</div>`
+  return `<section class="search-area"><nav class="collection-tabs" aria-label="Раздел">${[['Поиск','Поиск'],['Моя волна','Моя волна'],['Лайкнутые','Лайкнутые']].map(([v,t])=>`<button class="${view===v?'active':''} ${v==='Лайкнутые'?'liked-collection':''}" aria-pressed="${view===v}" onclick="chooseView('${v}')">${v==='Лайкнутые'?icon('heart'):v==='Моя волна'?icon('wave'):''}${t}</button>`).join('')}</nav><div class="search"><input id="search" aria-label="Поиск" placeholder="${view==='Лайкнутые'?'Поиск в лайкнутых':'Трек, исполнитель или ссылка'}" value="${esc(query)}" oninput="onSearch(this.value)"></div>${sources()}<div class="list" id="list">${list()}</div></section>`
 }
 
 function refreshList() {
@@ -552,7 +604,8 @@ async function logoutYandex() {
   try {
     ymSession = await api('/api/logout', 'POST');
     if (current.provider === 'yandex') {
-      audio.pause();
+      if (window.lyapaNative) await nativeMessage({action:'playback',command:'stop'});
+      else audio.pause();
       current = {
         id: 0,
         title: 'Выберите трек',
@@ -687,6 +740,7 @@ function closeModal() {
 }
 
 function render() {
+  if (window.lyapaNative && !applyingNativeState) nativeMessage({action:'playback',command:'queue',queue:playbackQueue()}).catch(()=>{});
   document.getElementById('shortcut-label').textContent = shortcutLabel();
   app.className = 'app ' + (level === 2 ? 'quick' : '');
   app.classList.toggle('hidden', level === 0);
@@ -739,12 +793,21 @@ document.addEventListener('keydown', e => {
     else setLevel(0)
   }
 });
+if (window.lyapaSnapshot && Array.isArray(window.lyapaSnapshot.tracks)) {
+  const saved = window.lyapaSnapshot;
+  tracks = saved.tracks; queue = saved.queue || []; history = saved.history || [];
+  source = saved.source || 'Все'; likesSource = saved.likesSource || 'Все'; query = saved.query || '';
+  view = saved.view || 'Поиск'; searchResults = saved.searchResults || []; waveSeed = saved.waveSeed || 0;
+  nextTrackId = saved.nextTrackId || 10000;
+  for (const [key, id] of saved.remoteIds || []) remoteIds.set(key, id)
+}
+if (window.lyapaPlayback) nativePlaybackState(window.lyapaPlayback);
 render();
 if (window.lyapaShortcut) settings.shortcut = window.lyapaShortcut;
+if (window.lyapaFirstLaunch) showWelcome();
 nativeMessage({
   action: 'ready'
 }).catch(() => {});
-if (window.lyapaFirstLaunch) showWelcome();
 if (window.MUZYCHKA_KEY) {
   pollAuth();
   pollDownloads()

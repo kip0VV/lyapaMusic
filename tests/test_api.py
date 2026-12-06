@@ -105,6 +105,41 @@ class APITests(unittest.TestCase):
         self.assertEqual(response.status, 206)
         self.assertEqual(response.read(), b"2345")
 
+    def test_resolve_local_and_protected_yandex_mime(self):
+        m = self.module
+        with self.request("/api/playback/resolve?provider=local&id=sample") as response:
+            path = json.load(response)["url"]
+        with self.request(path) as response:
+            self.assertEqual(response.read(), b"0123456789")
+        stream = N(url="https://audio.example/test", content_type="audio/mpeg")
+        upstream = N(
+            status_code=206,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": "4",
+                "Content-Range": "bytes 0-3/10",
+            },
+            iter_content=lambda _: iter([b"0123"]),
+        )
+
+        class Response:
+            def __enter__(self):
+                return upstream
+
+            def __exit__(self, *args):
+                pass
+
+        with (
+            patch.object(m.STREAMS, "resolve", return_value=stream),
+            patch("requests.get", return_value=Response()),
+        ):
+            with self.request(
+                "/api/media/yandex?id=123&key=" + m.KEY, headers={"Range": "bytes=0-3"}
+            ) as response:
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.headers["Content-Type"], "audio/mpeg")
+                self.assertEqual(response.read(), b"0123")
+
     def test_bad_download_link(self):
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.request("/api/download", {"url": "https://example.invalid/a"})

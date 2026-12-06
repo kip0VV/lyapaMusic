@@ -1,4 +1,4 @@
-lyapa 0.1.0 — macOS 14+ · Apple Silicon
+lyapa 0.1.1 — macOS 14+ · Apple Silicon
 
 1. Перетащите lyapa.app в Applications.
 2. Откройте приложение. При первом запуске появится подсказка о клавишах.

@@ -19,6 +19,8 @@ with tempfile.TemporaryDirectory(prefix="lyapa-smoke-") as home:
         html = urlopen(url).read().decode()
         key = json.loads(re.search(r'window.MUZYCHKA_KEY=("[^"]+");', html).group(1))
 
+        assert ready["key"] == key
+
         def api(path):
             return json.load(
                 urlopen(

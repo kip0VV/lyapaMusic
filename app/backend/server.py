@@ -7,6 +7,9 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from yandex_music import Client
 from downloads import Downloads, DownloadError
+from media import StreamResolver, PlaybackError
+
+STREAMS = StreamResolver()
 
 YM_IO = threading.RLock()
 
@@ -217,62 +220,83 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(
                 {"download": DOWNLOADS.state, "library": DOWNLOADS.library()}
             )
+        if parsed.path == "/api/playback/resolve":
+            if not self.api_ok():
+                return self.reply({"error": "Forbidden"}, 403)
+            params = parse_qs(parsed.query)
+            provider = params.get("provider", [""])[0]
+            track_id = params.get("id", [""])[0]
+            if provider == "local":
+                if not DOWNLOADS.path(track_id):
+                    return self.reply(
+                        {"error": "Файл не найден. Возможно, он был перемещён."}, 404
+                    )
+            elif provider == "yandex" and track_id.isdigit():
+                try:
+                    with YM_IO:
+                        STREAMS.resolve(CLIENT, track_id)
+                except PlaybackError as exc:
+                    return self.reply({"error": str(exc)}, 409)
+            else:
+                return self.reply({"error": "Неподдерживаемый трек"}, 400)
+            from urllib.parse import urlencode
+
+            path = (
+                "/api/media/" + provider + "?" + urlencode({"id": track_id, "key": KEY})
+            )
+            return self.reply({"url": path})
         if parsed.path == "/api/media/yandex":
             if not self.host_ok() or not secrets.compare_digest(
                 parse_qs(parsed.query).get("key", [""])[0], KEY
             ):
                 return self.reply({"error": "Forbidden"}, 403)
-            if CLIENT is None:
-                return self.reply({"error": "Подключите Яндекс"}, 409)
             track_id = parse_qs(parsed.query).get("id", [""])[0]
             if not track_id.isdigit():
                 return self.reply({"error": "Invalid track"}, 400)
+            headers_sent = False
             try:
                 import requests
 
                 with YM_IO:
-                    options = CLIENT.tracks_download_info(track_id)
-                    variants = (
-                        sorted(
-                            [x for x in options if not getattr(x, "gain", False)],
-                            key=lambda x: (x.codec == "mp3", x.bitrate_in_kbps or 0),
-                            reverse=True,
-                        )
-                        or options
-                    )
-                    if not variants:
-                        return self.reply({"error": "Трек недоступен"}, 403)
-                    url = variants[0].get_direct_link()
-                if urlparse(url).scheme != "https":
-                    return self.reply({"error": "Invalid media URL"}, 502)
-                headers = (
-                    {"Range": self.headers["Range"]}
-                    if self.headers.get("Range")
-                    else {}
-                )
+                    stream = STREAMS.resolve(CLIENT, track_id)
+                headers = {"Accept-Encoding": "identity"}
+                if self.headers.get("Range"):
+                    headers["Range"] = self.headers["Range"]
                 with requests.get(
-                    url, headers=headers, stream=True, timeout=30
+                    stream.url, headers=headers, stream=True, timeout=30
                 ) as media:
                     if media.status_code not in (200, 206):
-                        return self.reply({"error": "Трек недоступен"}, 502)
+                        return self.reply(
+                            {
+                                "error": "Аудиопоток временно недоступен. Выберите трек ещё раз."
+                            },
+                            502,
+                        )
                     self.send_response(media.status_code)
                     self.headers_common()
-                    for key in (
-                        "Content-Type",
-                        "Content-Length",
-                        "Content-Range",
-                        "Accept-Ranges",
-                    ):
+                    # CDN commonly returns application/octet-stream. WebKit/AVPlayer
+                    # must receive the actual audio codec, not that generic MIME type.
+                    self.send_header("Content-Type", stream.content_type)
+                    for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
                         if media.headers.get(key):
                             self.send_header(key, media.headers[key])
                     self.end_headers()
+                    headers_sent = True
                     for chunk in media.iter_content(65536):
                         if chunk:
                             self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except PlaybackError as exc:
+                if not headers_sent:
+                    self.reply({"error": str(exc)}, 409)
             except Exception:
-                return self.reply({"error": "Воспроизведение недоступно"}, 502)
+                if not headers_sent:
+                    self.reply(
+                        {"error": "Не удалось получить аудиопоток Яндекса."}, 502
+                    )
+                else:
+                    self.close_connection = True
             return
         if parsed.path == "/api/media/local":
             if not self.host_ok() or not secrets.compare_digest(
@@ -477,6 +501,7 @@ if __name__ == "__main__":
             {
                 "port": server.server_port,
                 "url": f"http://127.0.0.1:{server.server_port}/",
+                "key": KEY,
             }
         ),
         flush=True,

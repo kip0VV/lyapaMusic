@@ -1,6 +1,110 @@
 import AppKit
 import WebKit
 import Carbon
+import AVFoundation
+
+final class Playback {
+    let player = AVPlayer()
+    var baseURL: URL?
+    var key = ""
+    var track: [String: Any] = [:]
+    var queue: [[String: Any]] = []
+    var history: [[String: Any]] = []
+    var onChange: (() -> Void)?
+    var observation: NSKeyValueObservation?
+    var endObserver: NSObjectProtocol?
+    var request: URLSessionDataTask?
+    var generation = 0
+    var loading = false
+    var error = ""
+
+    init() {
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] notification in
+            guard let self, notification.object as? AVPlayerItem === self.player.currentItem else { return }
+            self.next()
+        }
+    }
+    func play(_ value: [String: Any], remember: Bool = true) {
+        guard let baseURL, let provider = value["provider"] as? String,
+              ["local", "yandex"].contains(provider), let id = value["providerId"] as? String else { return }
+        if remember, !track.isEmpty, (track["id"] as? Int) != (value["id"] as? Int) { history.append(track); history = Array(history.suffix(100)) }
+        track = value
+        queue.removeAll { ($0["id"] as? Int) == (value["id"] as? Int) }
+        generation += 1
+        let token = generation
+        request?.cancel()
+        observation = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        loading = true
+        error = ""
+        onChange?()
+        var components = URLComponents(url: baseURL.appendingPathComponent("api/playback/resolve"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "provider", value: provider), URLQueryItem(name: "id", value: id)]
+        var requestValue = URLRequest(url: components.url!)
+        requestValue.setValue(key, forHTTPHeaderField: "X-Muzychka-Key")
+        requestValue.timeoutInterval = 45
+        request = URLSession.shared.dataTask(with: requestValue) { [weak self] data, response, networkError in
+            let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                guard let self, token == self.generation else { return }
+                guard networkError == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+                      let path = object?["url"] as? String, let url = URL(string: path, relativeTo: baseURL)?.absoluteURL,
+                      url.host == baseURL.host, url.port == baseURL.port, url.scheme == "http" else {
+                    self.loading = false
+                    self.error = object?["error"] as? String ?? "Не удалось получить аудио. Проверьте соединение."
+                    self.onChange?(); return
+                }
+                let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 5
+                self.observation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                    DispatchQueue.main.async {
+                        guard let self, token == self.generation else { return }
+                        if item.status == .readyToPlay { self.loading = false }
+                        if item.status == .failed {
+                            self.loading = false
+                            self.error = "Не удалось воспроизвести трек. Попробуйте другой трек или войдите заново."
+                        }
+                        self.onChange?()
+                    }
+                }
+                self.player.replaceCurrentItem(with: item)
+                self.player.play()
+                self.onChange?()
+            }
+        }
+        request?.resume()
+    }
+    func next() {
+        if let value = queue.first { play(value) }
+        else { player.pause(); onChange?() }
+    }
+    func previous() {
+        guard let value = history.popLast() else { return }
+        if !track.isEmpty { queue.insert(track, at: 0) }
+        play(value, remember: false)
+    }
+    func toggle() {
+        guard player.currentItem != nil else { if !track.isEmpty { play(track, remember: false) }; return }
+        if player.rate == 0 { player.play() } else { player.pause() }
+        onChange?()
+    }
+    func stop() {
+        generation += 1; request?.cancel(); observation = nil
+        player.pause(); player.replaceCurrentItem(with: nil)
+        track = [:]; queue = []; history = []; loading = false; error = ""; onChange?()
+    }
+    var state: [String: Any] {
+        let seconds = player.currentTime().seconds
+        let duration = player.currentItem?.duration.seconds ?? 0
+        return ["track": track, "queue": queue, "paused": player.rate == 0, "loading": loading,
+                "time": seconds.isFinite ? seconds : 0, "duration": duration.isFinite ? duration : 0, "error": error]
+    }
+}
+
+final class TitleDragView: NSView {
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+}
 
 final class PlayerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -10,6 +114,12 @@ final class PlayerPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     var panel: PlayerPanel!
     var web: WKWebView!
+    let playback = Playback()
+    var baseURL: URL?
+    var uiSnapshot: [String: Any] = [:]
+    var pendingScript = ""
+    var uiReady = false
+    var progressObserver: Any?
     var backend: Process?
     var outputPipe: Pipe?
     var statusItem: NSStatusItem!
@@ -26,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         createWindow()
+        playback.onChange = { [weak self] in self?.sendPlaybackState() }
         createMenu()
         installHotKeyHandler()
         shortcutError = registerShortcut(shortcut)
@@ -33,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func createWindow() {
-        panel = PlayerPanel(contentRect: NSRect(x: 0, y: 0, width: 350, height: 245), styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = PlayerPanel(contentRect: NSRect(x: 0, y: 0, width: 350, height: 245), styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         panel.title = "lyapa"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -47,6 +158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.backgroundColor = NSColor(calibratedRed: 0.118, green: 0.125, blue: 0.133, alpha: 1)
         panel.delegate = self
+        panel.center()
+    }
+    func jsonString(_ value: Any) -> String {
+        (try? JSONSerialization.data(withJSONObject: value)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+    func createWebView() {
+        uiReady = false
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -58,14 +176,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let preferences = UserDefaults.standard.dictionary(forKey: "preferences") ?? [:]
         let preferencesData = try? JSONSerialization.data(withJSONObject: preferences)
         let preferencesJSON = preferencesData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        controller.addUserScript(WKUserScript(source: "window.lyapaPreferences=\(preferencesJSON);window.lyapaNative=true;window.lyapaShortcut=\(json);window.lyapaFirstLaunch=\(first ? "true" : "false");", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        controller.addUserScript(WKUserScript(source: "window.lyapaInitialLevel=\(level);window.lyapaSnapshot=\(jsonString(uiSnapshot));window.lyapaPlayback=\(jsonString(playback.state));window.lyapaPreferences=\(preferencesJSON);window.lyapaNative=true;window.lyapaShortcut=\(json);window.lyapaFirstLaunch=\(first ? "true" : "false");", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController = controller
         web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         panel.contentView = web
-        panel.center()
+        let drag = TitleDragView(frame: NSRect(x: 0, y: web.bounds.height - 32, width: 110, height: 32))
+        drag.autoresizingMask = [.minYMargin]
+        web.addSubview(drag)
     }
 
     func createMenu() {
@@ -110,9 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.launched = true
+                    self.baseURL = url
+                    self.playback.baseURL = url
+                    self.playback.key = object["key"] as? String ?? ""
+                    self.resizePanel()
+                    self.createWebView()
                     self.web.load(URLRequest(url: url))
-                    self.panel.makeKeyAndOrderFront(nil)
-                    NSApp.activate(ignoringOtherApps: true)
                 }
             }
         }
@@ -166,22 +289,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return nil
     }
 
+    // Never reveal the previous search/modal frame before the compact view is ready.
+    func present(_ script: String, targetLevel: Int) {
+        level = targetLevel
+        isModal = false
+        resizePanel()
+        if web == nil {
+            guard let baseURL else { return }
+            pendingScript = script
+            createWebView()
+            web.load(URLRequest(url: baseURL))
+        } else if !uiReady {
+            pendingScript = script
+        } else {
+            let shownWeb = web
+            web.evaluateJavaScript(script + ";document.body.getBoundingClientRect().height") { [weak self] _, error in
+                guard let self, error == nil, self.level > 0, self.web === shownWeb else { return }
+                self.revealPanel()
+            }
+        }
+    }
+    func revealPanel() {
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if progressObserver == nil {
+            progressObserver = playback.player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main) { [weak self] _ in self?.sendPlaybackState() }
+        }
+        sendPlaybackState()
+    }
+    func sendPlaybackState() {
+        guard let web, panel.isVisible else { return }
+        web.evaluateJavaScript("if(typeof nativePlaybackState==='function')nativePlaybackState(\(jsonString(playback.state)))")
+    }
+    func hidePanel() {
+        panel.orderOut(nil)
+        if let observer = progressObserver { playback.player.removeTimeObserver(observer); progressObserver = nil }
+        // Keep only native audio + queue; release WebKit and its page timers.
+        guard let oldWeb = web else { return }
+        oldWeb.stopLoading()
+        oldWeb.configuration.userContentController.removeScriptMessageHandler(forName: "lyapa", contentWorld: .page)
+        oldWeb.navigationDelegate = nil
+        oldWeb.uiDelegate = nil
+        panel.contentView = nil
+        web = nil
+    }
+
     func cycle() {
-        if !panel.isVisible { panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
-        web.evaluateJavaScript("if(typeof advance==='function'){if(typeof closeModal==='function')closeModal();advance()}")
+        if !panel.isVisible {
+            present("if(typeof closeModal==='function')closeModal();if(typeof setLevel==='function')setLevel(1)", targetLevel: 1)
+        } else {
+            web.evaluateJavaScript("if(typeof advance==='function'){if(typeof closeModal==='function')closeModal();advance()}")
+        }
     }
     @objc func showPlayer() {
-        panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-        web.evaluateJavaScript("if(typeof setLevel==='function')setLevel(1)")
+        present("if(typeof closeModal==='function')closeModal();if(typeof setLevel==='function')setLevel(1)", targetLevel: 1)
     }
     @objc func showSettings() {
-        panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-        web.evaluateJavaScript("if(typeof setLevel==='function'){setLevel(2);openSettings()}")
+        present("if(typeof setLevel==='function'){setLevel(2);openSettings()}", targetLevel: 2)
     }
     @objc func quit() { NSApp.terminate(nil) }
     func resizePanel() {
-        let width: CGFloat = isModal ? 390 : level == 2 ? 510 : 350
-        let height: CGFloat = isModal ? 540 : level == 2 ? 630 : 245
+        let saved = UserDefaults.standard.dictionary(forKey: "windowSize\(level)") ?? [:]
+        let available = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width = min(available.width, isModal ? max(panel.frame.width, 390) : CGFloat(saved["width"] as? Double ?? (level == 2 ? 510 : 350)))
+        let height = min(available.height, isModal ? max(panel.frame.height, 540) : CGFloat(saved["height"] as? Double ?? (level == 2 ? 630 : 245)))
+        panel.minSize = NSSize(width: isModal ? 390 : level == 2 ? 400 : 320, height: isModal ? 540 : level == 2 ? 500 : 245)
         var frame = panel.frame
         let oldTop = frame.maxY
         frame.size = NSSize(width: width, height: height)
@@ -193,12 +365,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         panel.setFrame(frame, display: true, animate: false)
     }
 
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard !isModal, level > 0 else { return }
+        UserDefaults.standard.set(["width": panel.frame.width, "height": panel.frame.height], forKey: "windowSize\(level)")
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any], let action = body["action"] as? String else { replyHandler(nil, "Invalid request"); return }
         switch action {
         case "level":
             level = min(2, max(0, body["level"] as? Int ?? 1))
-            if level == 0 { panel.orderOut(nil) } else { resizePanel() }
+            if level == 0 {
+                if let snapshot = body["snapshot"] as? [String: Any] { uiSnapshot = snapshot }
+                DispatchQueue.main.async { [weak self] in self?.hidePanel() }
+            } else { resizePanel() }
+        case "playback":
+            switch body["command"] as? String {
+            case "play":
+                if let queue = body["queue"] as? [[String: Any]] { playback.queue = queue }
+                if let track = body["track"] as? [String: Any] { playback.play(track) }
+            case "queue": playback.queue = body["queue"] as? [[String: Any]] ?? []
+            case "toggle": playback.toggle()
+            case "next": playback.next()
+            case "previous": playback.previous()
+            case "stop": playback.stop()
+            case "seek":
+                if let seconds = body["time"] as? Double, seconds.isFinite, seconds >= 0 { playback.player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) }
+            default: break
+            }
         case "modal": isModal = body["open"] as? Bool ?? false; resizePanel()
         case "shortcut":
             guard let candidate = body["shortcut"] as? [String: Any] else { replyHandler(["ok":false,"error":"Выберите сочетание"],nil);return }
@@ -217,7 +411,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             }
         case "onboarded": UserDefaults.standard.set(true, forKey: "onboarded")
         case "ready":
+            uiReady = true
             resizePanel()
+            let script = pendingScript
+            pendingScript = ""
+            let readiedWeb = web
+            web.evaluateJavaScript(script + ";document.body.getBoundingClientRect().height") { [weak self] _, error in
+                guard let self, error == nil, self.level > 0, self.web === readiedWeb else { return }
+                self.revealPanel()
+            }
             if let error = shortcutError {
                 let encoded = (try? JSONSerialization.data(withJSONObject: [error])).flatMap { String(data:$0,encoding:.utf8) } ?? "[]"
                 web.evaluateJavaScript("setTimeout(()=>{openSettings();toast(\(encoded)[0])},300)")
@@ -239,11 +441,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return nil
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        web.evaluateJavaScript("if(typeof setLevel==='function')setLevel(0)")
-        panel.orderOut(nil);return false
+        web?.evaluateJavaScript("if(typeof setLevel==='function')setLevel(0)")
+        return false
     }
     func applicationWillTerminate(_ notification: Notification) {
         stopping = true
+        playback.stop()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         if let process = backend, process.isRunning { process.terminate();process.waitUntilExit() }
