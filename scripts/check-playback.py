@@ -37,9 +37,7 @@ with tempfile.TemporaryDirectory(prefix="lyapa-playback-") as temporary:
     threading.Thread(target=http.serve_forever, daemon=True).start()
     source = (root / "app/macos/Lyapa.swift").read_text()
     player = source[
-        source.index("final class Playback {") : source.index(
-            "final class TitleDragView"
-        )
+        source.index("final class Playback {") : source.index("final class PlayerPanel")
     ]
     driver = r"""
 let engine = Playback()

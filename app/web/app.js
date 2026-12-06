@@ -185,6 +185,7 @@ function upsert(t) {
     id,
     title: t.title,
     artist: t.artist,
+    artistIds: t.artistIds || [],
     source: provider === 'local' ? 'На Mac' : 'Яндекс',
     saved: provider === 'local',
     liked: !!t.liked,
@@ -383,8 +384,43 @@ async function searchRemote() {
   }
 }
 
+let recommendationIds = [], recommendationKey = '', recommendationStatus = '', recommendationError = '';
+let recommendationVersion = 0;
+function localSuggestionsOnly() {
+  return settings.downloadedOnly || source === 'На Mac' || (settings.sameService && current.provider === 'local')
+}
+async function loadRecommendations(force = false) {
+  if (view !== 'Поиск' || query.trim() || !current.id || !window.MUZYCHKA_KEY || localSuggestionsOnly()) return;
+  const seed = current;
+  const key = seed.provider + ':' + seed.providerId + ':' + !!settings.sameArtist;
+  if (!force && key === recommendationKey) return;
+  recommendationKey = key;
+  recommendationIds = [];
+  recommendationStatus = 'loading';
+  recommendationError = '';
+  const version = ++recommendationVersion;
+  try {
+    const result = await api('/api/recommendations?provider=' + encodeURIComponent(seed.provider) + '&id=' + encodeURIComponent(seed.providerId) + '&sameArtist=' + (settings.sameArtist ? '1' : '0'));
+    if (version !== recommendationVersion || current.id !== seed.id) return;
+    recommendationIds = result.tracks.map(t => upsert(t).id);
+    recommendationStatus = 'ready'
+  } catch (e) {
+    if (version !== recommendationVersion || current.id !== seed.id) return;
+    recommendationStatus = 'error';
+    recommendationError = e.message
+  }
+  refreshList()
+}
+
+function sameArtistAsCurrent(track) {
+  if (current.artistIds?.length && track.artistIds?.length) return track.artistIds.some(id => current.artistIds.includes(id));
+  const names = current.artist.toLowerCase().split(',').map(s => s.trim());
+  return track.artist.toLowerCase().split(',').some(s => names.includes(s.trim()))
+}
 function candidates() {
+  const suggested = view === 'Поиск' && !query.trim();
   let rows = tracks.filter(t => {
+    if (suggested && (!current.id || (localSuggestionsOnly() ? !t.saved : !recommendationIds.includes(t.id)))) return false;
     if (view === 'Поиск' && query.trim() && source !== 'На Mac' && t.provider !== 'local' && !searchResults.includes(t.id)) return false;
     const f = view === 'Лайкнутые' ? likesSource : source;
     return (f === 'Все' || (f === 'На Mac' ? t.saved : t.source === f)) && (view !== 'Лайкнутые' || t.liked) && (view !== 'Скачанное' || t.saved) && (t.title + ' ' + t.artist).toLowerCase().includes(query.toLowerCase())
@@ -398,7 +434,7 @@ function candidates() {
       return score(b) - score(a) || ((a.id + waveSeed) % 9 - (b.id + waveSeed) % 9)
     })
   }
-  if (!query && (view === 'Поиск' || view === 'Моя волна')) rows = rows.filter(t => t.id !== current.id && (!settings.sameService || t.source === current.source) && (!settings.sameArtist || t.artist === current.artist) && (!settings.sameMood || t.mood === current.mood) && (!settings.excludeLiked || !t.liked) && (!settings.excludeSaved || !t.saved) && (!settings.downloadedOnly || t.saved));
+  if (!query && (view === 'Поиск' || view === 'Моя волна')) rows = rows.filter(t => t.id !== current.id && (!settings.sameService || t.source === current.source) && (!settings.sameArtist || sameArtistAsCurrent(t)) && (!settings.sameMood || !current.mood || t.mood === current.mood) && (!settings.excludeLiked || !t.liked) && (!settings.excludeSaved || !t.saved) && (!settings.downloadedOnly || t.saved));
   if (view === 'Лайкнутые') rows.sort((a, b) => likesSort === 'title' ? a.title.localeCompare(b.title, 'ru') : likesSort === 'artist' ? a.artist.localeCompare(b.artist, 'ru') || a.title.localeCompare(b.title, 'ru') : (b.likedAt || b.id) - (a.likedAt || a.id));
   return rows
 }
@@ -488,7 +524,7 @@ function sortMenu() {
 
 function list() {
   const rows = candidates();
-  return `<div class="section-title"><span>${query?'Результаты':view==='Поиск'?'К текущему треку':view==='Очередь'?'Далее':view}</span>${view==='Лайкнутые'?`<div class="list-tools">${window.MUZYCHKA_KEY&&ymSession.status==='connected'?`<button class="refresh-likes" aria-label="Обновить лайкнутые" title="Обновить" onclick="importYandexLikes()">${icon('refresh')}</button>`:''}${sortMenu()}</div>`:`<span>${rows.length}</span>`}</div>${view==='Поиск'&&query&&source!=='На Mac'?`<div class="search-state">${searchStatus==='loading'?'Ищем…':Object.values(searchErrors).map(esc).join(' · ')}</div>`:''}${rows.map(t=>`<div class="row ${current.id===t.id?'selected':''}"><button class="art" aria-label="Включить ${esc(t.title)}" onclick="play(${t.id})">${icon('play')}</button><div class="meta"><div class="name">${esc(t.title)}</div><div class="artist">${esc(t.artist)}</div></div><span class="badge">${t.source==='Яндекс'?'ЯМ':'Mac'}${t.saved&&t.source!=='На Mac'?' · Mac':''}</span>${heart(t)}<button class="enqueue" aria-label="В очередь ${esc(t.title)}" title="В очередь" onclick="enqueue(${t.id})">${icon('add')}</button><span class="asset-status" title="${t.saved?'Скачано':'Онлайн'}">${t.saved?icon('check'):''}</span></div>`).join('')||'<div class="empty">Нет треков</div>'}`
+  return `<div class="section-title"><span>${query?'Результаты':view==='Поиск'?'К текущему треку':view==='Очередь'?'Далее':view}</span>${view==='Лайкнутые'?`<div class="list-tools">${window.MUZYCHKA_KEY&&ymSession.status==='connected'?`<button class="refresh-likes" aria-label="Обновить лайкнутые" title="Обновить" onclick="importYandexLikes()">${icon('refresh')}</button>`:''}${sortMenu()}</div>`:`<span>${rows.length}</span>`}</div>${view==='Поиск'&&query&&source!=='На Mac'?`<div class="search-state">${searchStatus==='loading'?'Ищем…':Object.values(searchErrors).map(esc).join(' · ')}</div>`:''}${view==='Поиск'&&!query.trim()&&!localSuggestionsOnly()&&recommendationStatus==='loading'?'<div class="search-state">Ищем похожие…</div>':''}${view==='Поиск'&&!query.trim()&&!localSuggestionsOnly()&&recommendationStatus==='error'?`<div class="search-state">${esc(recommendationError)} <button class="quiet" onclick="loadRecommendations(true)">Повторить</button></div>`:''}${rows.map(t=>`<div class="row ${current.id===t.id?'selected':''}"><button class="art" aria-label="Включить ${esc(t.title)}" onclick="play(${t.id})">${icon('play')}</button><div class="meta"><div class="name">${esc(t.title)}</div><div class="artist">${esc(t.artist)}</div></div><span class="badge">${t.source==='Яндекс'?'ЯМ':'Mac'}${t.saved&&t.source!=='На Mac'?' · Mac':''}</span>${heart(t)}<button class="enqueue" aria-label="В очередь ${esc(t.title)}" title="В очередь" onclick="enqueue(${t.id})">${icon('add')}</button><span class="asset-status" title="${t.saved?'Скачано':'Онлайн'}">${t.saved?icon('check'):''}</span></div>`).join('')||(view==='Поиск'&&!query.trim()&&recommendationStatus==='loading'?'':`<div class="empty">${view==='Поиск'&&!query.trim()&&!current.id?'Включите трек или начните поиск':'Нет треков'}</div>`)}`
 }
 
 function searchArea() {
@@ -496,6 +532,7 @@ function searchArea() {
 }
 
 function refreshList() {
+  loadRecommendations();
   const el = document.getElementById('list');
   if (el) el.innerHTML = list()
 }
@@ -559,6 +596,8 @@ function drawAuth() {
   if (!window.MUZYCHKA_KEY) body = '<div class="auth-message">Откройте «lyapa.app».</div>';
   else if (t.status === 'connected') body = `<div class="account-profile"><div class="account-avatar">${icon('profile')}</div><div class="account-name">${esc(t.account)}</div><div class="account-service"><span class="status-dot"></span>Яндекс Музыка</div></div><div class="account-actions"><button class="account-tile" onclick="closeModal();setLevel(2);likesSource='Яндекс';chooseView('Лайкнутые')">${icon('heart')}<strong>Лайкнутые</strong><span>${t.likes_status==='loading'?'Обновляются…':t.imported!==undefined?t.imported+' треков':'Открыть'}</span></button><button class="account-tile" onclick="showDisconnect()">${icon('disconnect')}<strong>Подключение</strong><span>Настроить</span></button></div>${t.likes_status==='error'?`<p class="auth-message">${esc(t.message)}</p>`:''}`;
   else if (t.status === 'waiting') body = `<div class="auth-code">${esc(t.code)}</div><a class="auth-link" href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">Подтвердить в Яндексе</a><p class="auth-message">Ожидаем подтверждение</p><button class="quiet" onclick="logoutYandex()">Отменить</button>`;
+  else if (t.status === 'restoring') body = '<p class="auth-message">Подключаем аккаунт…</p>';
+  else if (t.status === 'offline') body = `<p class="auth-message">${esc(t.message)}</p><button onclick="reconnectYandex()">Повторить</button>`;
   else if (t.status === 'starting') body = '<p class="auth-message">Получаем код…</p>';
   else body = `${t.status==='error'?`<p class="auth-message">${esc(t.message)}</p>`:''}<div class="connect-services"><button onclick="startYandex()"><strong>Яндекс Музыка</strong><span>Подключить</span></button></div>`;
   showDialog(`<h2>Аккаунты <button aria-label="Закрыть" onclick="closeModal()">${icon('close')}</button></h2>${body}`)
@@ -566,6 +605,10 @@ function drawAuth() {
 
 function showDisconnect() {
   showDialog(`<h2><button aria-label="Назад" onclick="auth()">${icon('prev')}</button> Яндекс Музыка <button aria-label="Закрыть" onclick="closeModal()">${icon('close')}</button></h2><button onclick="logoutYandex()">Отключить аккаунт</button>`)
+}
+async function reconnectYandex() {
+  try { ymSession = await api('/api/reconnect', 'POST'); drawAuth(); pollAuth() }
+  catch (e) { toast(e.message) }
 }
 async function startYandex() {
   try {
@@ -618,6 +661,7 @@ async function logoutYandex() {
     tracks = tracks.filter(t => t.provider !== 'yandex');
     queue = queue.filter(id => tracks.some(t => t.id === id));
     connected = false;
+    recommendationVersion++; recommendationKey=''; recommendationIds=[]; recommendationStatus='';
     drawAuth();
     render()
   } catch (e) {
@@ -634,10 +678,12 @@ async function pollAuth() {
     }
     if (ymSession.likes_status === 'ready' && (old.likes_status !== 'ready' || old.imported !== ymSession.imported)) {
       installLikes(ymSession.tracks || []);
-      lastLikesSync = Date.now()
+      lastLikesSync = Date.now();
+      recommendationKey = '';
+      refreshList()
     }
     if (authVisible && !document.getElementById('modal').classList.contains('hidden')) drawAuth();
-    if (['starting', 'waiting'].includes(ymSession.status) || ymSession.likes_status === 'loading') authPoll = setTimeout(pollAuth, 2000)
+    if (['starting', 'waiting', 'restoring'].includes(ymSession.status) || ymSession.likes_status === 'loading') authPoll = setTimeout(pollAuth, 2000)
   } catch (e) {
     toast(e.message)
   }
@@ -740,6 +786,7 @@ function closeModal() {
 }
 
 function render() {
+  loadRecommendations();
   if (window.lyapaNative && !applyingNativeState) nativeMessage({action:'playback',command:'queue',queue:playbackQueue()}).catch(()=>{});
   document.getElementById('shortcut-label').textContent = shortcutLabel();
   app.className = 'app ' + (level === 2 ? 'quick' : '');

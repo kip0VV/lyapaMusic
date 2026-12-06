@@ -2,6 +2,38 @@ import AppKit
 import WebKit
 import Carbon
 import AVFoundation
+import Security
+
+struct SavedSession {
+    static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "io.github.kip0VV.lyapaMusic.yandex",
+         kSecAttrAccount as String: "session",
+         kSecAttrSynchronizable as String: false]
+    }
+    static func read() -> (String?, OSStatus) {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return (nil, status) }
+        return (String(data: data, encoding: .utf8), status)
+    }
+    static func save(_ token: String) -> OSStatus {
+        let data = Data(token.utf8)
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status != errSecItemNotFound { return status }
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrLabel as String] = "lyapa · Яндекс Музыка"
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+    static func remove() -> OSStatus {
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecItemNotFound ? errSecSuccess : status
+    }
+}
 
 final class Playback {
     let player = AVPlayer()
@@ -102,13 +134,25 @@ final class Playback {
     }
 }
 
-final class TitleDragView: NSView {
-    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
-}
-
 final class PlayerPanel: NSPanel {
+    var headerDraggingEnabled = true
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+    static func isHeaderPoint(_ point: NSPoint, bounds: NSRect, flipped: Bool) -> Bool {
+        let distanceFromTop = flipped ? point.y - bounds.minY : bounds.maxY - point.y
+        return point.x >= bounds.minX && point.x < bounds.maxX - 100 && distanceFromTop >= 0 && distanceFromTop < 36
+    }
+    // Handle the header before WebKit's internal views can consume the mouse.
+    override func sendEvent(_ event: NSEvent) {
+        if headerDraggingEnabled, event.type == .leftMouseDown, let contentView {
+            let point = contentView.convert(event.locationInWindow, from: nil)
+            if Self.isHeaderPoint(point, bounds: contentView.bounds, flipped: contentView.isFlipped) {
+                performDrag(with: event)
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
@@ -122,6 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var progressObserver: Any?
     var backend: Process?
     var outputPipe: Pipe?
+    var inputPipe: Pipe?
+    var sessionStorageError: String?
     var statusItem: NSStatusItem!
     var hotKey: EventHotKeyRef?
     var handler: EventHandlerRef?
@@ -151,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.isMovable = true
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
@@ -183,9 +230,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         panel.contentView = web
-        let drag = TitleDragView(frame: NSRect(x: 0, y: web.bounds.height - 32, width: 110, height: 32))
-        drag.autoresizingMask = [.minYMargin]
-        web.addSubview(drag)
     }
 
     func createMenu() {
@@ -210,10 +254,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["--port", "0"]
+        process.arguments = ["--port", "0", "--native-auth"]
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "PYTHONUNBUFFERED": "1"]
         let pipe = Pipe()
         process.standardOutput = pipe
+        let input = Pipe()
+        process.standardInput = input
+        inputPipe = input
         process.standardError = FileHandle.nullDevice
         backend = process
         outputPipe = pipe
@@ -222,13 +269,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             let chunk = handle.availableData
             if chunk.isEmpty { return }
             buffer.append(chunk)
-            if let lineEnd = buffer.firstIndex(of: 10) {
+            while let lineEnd = buffer.firstIndex(of: 10) {
                 let line = Data(buffer[..<lineEnd])
                 buffer.removeSubrange(...lineEnd)
-                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let text = object["url"] as? String, let url = URL(string: text), url.host == "127.0.0.1" else { return }
-                handle.readabilityHandler = nil
+                guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
                 DispatchQueue.main.async {
                     guard let self else { return }
+                    if let event = object["event"] as? String {
+                        if event == "session", let token = object["token"] as? String, !token.isEmpty {
+                            if SavedSession.save(token) != errSecSuccess { self.sessionStorageError = "Не удалось сохранить вход в Связке ключей macOS." }
+                        } else if event == "logout" || event == "expired" {
+                            if SavedSession.remove() != errSecSuccess { self.sessionStorageError = "Не удалось удалить вход из Связки ключей macOS." }
+                        }
+                        if let warning = self.sessionStorageError, self.panel.isVisible, self.uiReady {
+                            self.web?.evaluateJavaScript("toast(\(self.jsonString([warning]))[0])")
+                            self.sessionStorageError = nil
+                        }
+                        return
+                    }
+                    guard !self.launched, let text = object["url"] as? String,
+                          let url = URL(string: text), url.host == "127.0.0.1" else { return }
                     self.launched = true
                     self.baseURL = url
                     self.playback.baseURL = url
@@ -245,7 +305,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 self.fail("Локальный плеер остановился. Перезапустите lyapa.")
             }
         }
-        do { try process.run() } catch { fail("Не удалось запустить локальный плеер.") }
+        do {
+            let (token, status) = SavedSession.read()
+            if status != errSecSuccess && status != errSecItemNotFound { sessionStorageError = "Связка ключей macOS недоступна. Проверьте, что она разблокирована." }
+            try process.run()
+            let data = try JSONSerialization.data(withJSONObject: ["token": token ?? ""])
+            try input.fileHandleForWriting.write(contentsOf: data + Data([10]))
+            try input.fileHandleForWriting.close()
+        } catch { fail("Не удалось запустить локальный плеер.") }
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self, !self.launched, !self.stopping else { return }
             self.fail("Плеер не запустился. Попробуйте открыть приложение ещё раз.")
@@ -316,6 +383,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             progressObserver = playback.player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main) { [weak self] _ in self?.sendPlaybackState() }
         }
         sendPlaybackState()
+        if let message = sessionStorageError {
+            web.evaluateJavaScript("toast(\(jsonString([message]))[0])")
+            sessionStorageError = nil
+        }
     }
     func sendPlaybackState() {
         guard let web, panel.isVisible else { return }
@@ -349,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
     @objc func quit() { NSApp.terminate(nil) }
     func resizePanel() {
+        panel.headerDraggingEnabled = !isModal
         let saved = UserDefaults.standard.dictionary(forKey: "windowSize\(level)") ?? [:]
         let available = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width = min(available.width, isModal ? max(panel.frame.width, 390) : CGFloat(saved["width"] as? Double ?? (level == 2 ? 510 : 350)))

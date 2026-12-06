@@ -73,6 +73,78 @@ class APITests(unittest.TestCase):
             )
         )
 
+    def test_catalogue_recommendations_and_live_like_flags(self):
+        m = self.module
+        with patch.object(
+            m.RECOMMENDATIONS,
+            "get",
+            return_value=[
+                {"provider": "yandex", "providerId": "999", "title": "Not in likes"}
+            ],
+        ):
+            rows = json.load(
+                self.request("/api/recommendations?provider=yandex&id=123")
+            )["tracks"]
+            self.assertEqual(rows[0]["providerId"], "999")
+            self.assertFalse(rows[0]["liked"])
+            m.STATE["tracks"] = [{"providerId": "999", "likedAt": 123}]
+            self.assertTrue(
+                json.load(self.request("/api/recommendations?provider=yandex&id=123"))[
+                    "tracks"
+                ][0]["liked"]
+            )
+        m.CLIENT = None
+        with self.assertRaises(urllib.error.HTTPError) as response:
+            self.request("/api/recommendations?provider=yandex&id=123")
+        self.assertEqual(response.exception.code, 409)
+
+    def test_saved_session_restores_without_device_login(self):
+        m = self.module
+        client = N(
+            token="fake-test-token",
+            init=lambda: client,
+            me=N(account=N(display_name="Test", login="test")),
+        )
+        with (
+            patch.object(m, "Client", return_value=client) as factory,
+            patch.object(m, "native_event") as event,
+        ):
+            m.restore_session("fake-test-token", m.GENERATION)
+            factory.assert_called_once_with("fake-test-token")
+            self.assertEqual(m.STATE["status"], "connected")
+            self.assertNotIn(
+                "fake-test-token", json.dumps(json.load(self.request("/api/session")))
+            )
+            event.assert_not_called()
+        with patch.object(m, "native_event") as event:
+            # POST endpoints without a body follow the native client's wire format.
+            request = urllib.request.Request(
+                self.url + "/api/logout",
+                method="POST",
+                headers={"X-Muzychka-Key": m.KEY, "Content-Length": "0"},
+            )
+            urllib.request.urlopen(request).close()
+            event.assert_called_once_with("logout")
+            self.assertEqual(m.RESTORE_TOKEN, "")
+
+    def test_expired_session_is_removed_but_network_failure_is_not(self):
+        m = self.module
+        unauthorized = type("UnauthorizedError", (Exception,), {})
+        with (
+            patch.object(m, "Client", side_effect=unauthorized()),
+            patch.object(m, "native_event") as event,
+        ):
+            m.restore_session("fake-test-token", m.GENERATION)
+            event.assert_called_once_with("expired")
+        with (
+            patch.object(m, "Client", side_effect=OSError()),
+            patch.object(m.time, "sleep"),
+            patch.object(m, "native_event") as event,
+        ):
+            m.restore_session("fake-test-token", m.GENERATION)
+            event.assert_not_called()
+            self.assertEqual(m.STATE["status"], "offline")
+
     def test_search_and_single_like(self):
         self.assertEqual(
             json.load(self.request("/api/search?q=song&provider=all"))["tracks"][0][

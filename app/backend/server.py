@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only Yandex Music auth spike. Tokens never leave this process."""
+"""Loopback music API. Credentials only cross the private native parent pipe."""
 
 import json, secrets, threading, time, sys, os, argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +8,9 @@ from urllib.parse import urlparse, parse_qs
 from yandex_music import Client
 from downloads import Downloads, DownloadError
 from media import StreamResolver, PlaybackError
+from recommendations import Recommendations
+
+RECOMMENDATIONS = Recommendations()
 
 STREAMS = StreamResolver()
 
@@ -23,6 +26,91 @@ LOCK = threading.RLock()
 STATE = {"status": "disconnected"}
 CLIENT = None
 GENERATION = 0
+NATIVE_AUTH = False
+RESTORE_TOKEN = ""
+PIPE_LOCK = threading.Lock()
+
+
+def native_event(event, **values):
+    # Private parent-child pipe only. Never include these events in HTTP responses.
+    if NATIVE_AUTH:
+        with PIPE_LOCK:
+            print(json.dumps({"event": event, **values}), flush=True)
+
+
+def connected(generation, client, save=False):
+    global CLIENT, RESTORE_TOKEN
+    with LOCK:
+        if generation != GENERATION:
+            return
+        account = client.me.account
+        CLIENT = client
+        RESTORE_TOKEN = client.token
+        STATE.clear()
+        STATE.update(
+            status="connected",
+            account=account.display_name or account.login or "Яндекс Музыка",
+            likes_status="idle",
+            tracks=[],
+        )
+        if save and client.token:
+            native_event("session", token=client.token)
+
+
+def restore_session(token, generation):
+    global CLIENT, RESTORE_TOKEN
+    for attempt in range(5):
+        with LOCK:
+            if generation != GENERATION:
+                return
+        try:
+            client = Client(token).init()
+            connected(generation, client)
+            return
+        except Exception as exc:
+            with LOCK:
+                if generation != GENERATION:
+                    return
+                if type(exc).__name__ == "UnauthorizedError":
+                    RESTORE_TOKEN = ""
+                    CLIENT = None
+                    STATE.clear()
+                    STATE.update(
+                        status="error",
+                        message="Яндекс отозвал сессию. Подтвердите вход заново.",
+                    )
+                    native_event("expired")
+                    return
+                STATE.update(
+                    status="restoring", message="Подключаем сохранённый аккаунт…"
+                )
+            if attempt < 4:
+                time.sleep(min(2**attempt * 2, 20))
+    with LOCK:
+        if generation == GENERATION:
+            STATE.update(
+                status="offline",
+                message="Нет связи с Яндексом. Сохранённый вход не удалён.",
+            )
+
+
+def read_saved_session():
+    global RESTORE_TOKEN
+    try:
+        command = json.loads(sys.stdin.readline(32768))
+        token = command.get("token")
+        if not isinstance(token, str) or len(token) > 16000:
+            raise ValueError()
+    except Exception:
+        token = ""
+    with LOCK:
+        generation = GENERATION
+        RESTORE_TOKEN = token
+        if not token:
+            STATE.clear()
+            STATE.update(status="disconnected")
+            return
+    restore_session(token, generation)
 
 
 def clean_error(exc):
@@ -71,18 +159,7 @@ def auth_worker(generation):
         if cancelled():
             return
         client.init()
-        account = client.me.account
-        with LOCK:
-            if cancelled():
-                return
-            CLIENT = client
-            STATE.clear()
-            STATE.update(
-                status="connected",
-                account=account.display_name or account.login or "Яндекс Музыка",
-                likes_status="idle",
-                tracks=[],
-            )
+        connected(generation, client, save=True)
     except Exception as exc:
         with LOCK:
             if not cancelled():
@@ -108,6 +185,11 @@ def import_worker(generation, client):
                     {
                         "providerId": str(track.id),
                         "title": track.title or "Без названия",
+                        "artistIds": [
+                            str(a.id)
+                            for a in track.artists
+                            if getattr(a, "id", None) is not None
+                        ],
                         "artist": ", ".join(a.name for a in track.artists)
                         or "Неизвестный артист",
                         "url": "https://music.yandex.ru/track/" + str(track.id),
@@ -220,6 +302,57 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(
                 {"download": DOWNLOADS.state, "library": DOWNLOADS.library()}
             )
+        if parsed.path == "/api/recommendations":
+            if not self.api_ok():
+                return self.reply({"error": "Forbidden"}, 403)
+            if CLIENT is None:
+                return self.reply(
+                    {"error": "Подключите Яндекс для подбора из каталога."}, 409
+                )
+            params = parse_qs(parsed.query)
+            provider = params.get("provider", ["yandex"])[0]
+            track_id = params.get("id", [""])[0]
+            if provider not in ("yandex", "local") or (
+                provider == "yandex" and not track_id.isdigit()
+            ):
+                return self.reply({"error": "Неподдерживаемый трек"}, 400)
+            title = artist = ""
+            if provider == "local":
+                item = next(
+                    (t for t in DOWNLOADS.library() if str(t["id"]) == track_id), None
+                )
+                if item is None:
+                    return self.reply({"error": "Файл не найден"}, 404)
+                title, artist = item.get("title", ""), item.get("artist", "")
+            try:
+                with YM_IO:
+                    rows = RECOMMENDATIONS.get(
+                        CLIENT,
+                        provider,
+                        track_id,
+                        title,
+                        artist,
+                        params.get("sameArtist", ["0"])[0] == "1",
+                    )
+                with LOCK:
+                    liked = {
+                        str(t["providerId"]): t.get("likedAt")
+                        for t in STATE.get("tracks", [])
+                    }
+                return self.reply(
+                    {
+                        "tracks": [
+                            {
+                                **t,
+                                "liked": t["providerId"] in liked,
+                                "likedAt": liked.get(t["providerId"]),
+                            }
+                            for t in rows
+                        ]
+                    }
+                )
+            except Exception as exc:
+                return self.reply({"error": clean_error(exc)}, 502)
         if parsed.path == "/api/playback/resolve":
             if not self.api_ok():
                 return self.reply({"error": "Forbidden"}, 403)
@@ -330,6 +463,11 @@ class Handler(BaseHTTPRequestHandler):
                             "providerId": str(t.id),
                             "title": t.title,
                             "artist": ", ".join(a.name for a in t.artists),
+                            "artistIds": [
+                                str(a.id)
+                                for a in t.artists
+                                if getattr(a, "id", None) is not None
+                            ],
                             "url": "https://music.yandex.ru/track/" + str(t.id),
                             "liked": str(t.id) in liked,
                             "available": bool(t.available),
@@ -393,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply({"error": "Not found"}, 404)
 
     def do_POST(self):
-        global GENERATION, CLIENT
+        global GENERATION, CLIENT, RESTORE_TOKEN
         if not self.api_ok():
             return self.reply({"error": "Forbidden"}, 403)
         if self.path in ("/api/download", "/api/like"):
@@ -431,6 +569,11 @@ class Handler(BaseHTTPRequestHandler):
                                     "providerId": str(t.id),
                                     "title": t.title,
                                     "artist": ", ".join(a.name for a in t.artists),
+                                    "artistIds": [
+                                        str(a.id)
+                                        for a in t.artists
+                                        if getattr(a, "id", None) is not None
+                                    ],
                                     "url": "https://music.yandex.ru/track/" + str(t.id),
                                     "liked": True,
                                     "likedAt": __import__("datetime")
@@ -464,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": "No body expected"}, 400)
         with LOCK:
             if self.path == "/api/start":
-                if STATE["status"] in {"starting", "waiting", "connected"}:
+                if STATE["status"] in {"starting", "waiting", "connected", "restoring"}:
                     return self.reply(STATE)
                 GENERATION += 1
                 CLIENT = None
@@ -473,11 +616,23 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(
                     target=auth_worker, args=(GENERATION,), daemon=True
                 ).start()
+            elif self.path == "/api/reconnect":
+                if not RESTORE_TOKEN:
+                    return self.reply({"error": "Сохранённый вход не найден"}, 409)
+                GENERATION += 1
+                STATE.update(status="restoring")
+                threading.Thread(
+                    target=restore_session,
+                    args=(RESTORE_TOKEN, GENERATION),
+                    daemon=True,
+                ).start()
             elif self.path == "/api/logout":
                 GENERATION += 1
+                RESTORE_TOKEN = ""
                 CLIENT = None
                 STATE.clear()
                 STATE.update(status="disconnected")
+                native_event("logout")
             elif self.path == "/api/import":
                 if CLIENT is None:
                     return self.reply({"error": "Сначала войдите"}, 409)
@@ -494,7 +649,11 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8768)
+    parser.add_argument("--native-auth", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    NATIVE_AUTH = args.native_auth
+    if NATIVE_AUTH:
+        STATE.update(status="restoring")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(
         json.dumps(
@@ -506,6 +665,8 @@ if __name__ == "__main__":
         ),
         flush=True,
     )
+    if NATIVE_AUTH:
+        threading.Thread(target=read_saved_session, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

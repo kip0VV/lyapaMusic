@@ -1,13 +1,19 @@
 """Smoke-test the packaged backend with an empty HOME. No accounts or network."""
 
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 app = Path(sys.argv[1] if len(sys.argv) > 1 else "build/lyapa.app").resolve()
 with tempfile.TemporaryDirectory(prefix="lyapa-smoke-") as home:
     process = subprocess.Popen(
-        [str(app / "Contents/Resources/backend/lyapa-backend"), "--port", "0"],
+        [
+            str(app / "Contents/Resources/backend/lyapa-backend"),
+            "--port",
+            "0",
+            "--native-auth",
+        ],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -28,6 +34,14 @@ with tempfile.TemporaryDirectory(prefix="lyapa-smoke-") as home:
                 )
             )
 
+        process.stdin.write('{"token":""}\n')
+        process.stdin.flush()
+        process.stdin.close()
+        deadline = time.monotonic() + 3
+        while (
+            api("/api/session")["status"] == "restoring" and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
         assert api("/api/session")["status"] == "disconnected"
         assert api("/api/downloads")["library"] == []
         assert "lyapa" in html
@@ -42,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix="lyapa-smoke-") as home:
         assert result.returncode == 0 and "ffmpeg version" in result.stdout
         assert not list(Path(home).rglob("*.json"))
         print(
-            "PASS: packaged backend starts without system Python, empty session/library, UI resource, bundled FFmpeg"
+            "PASS: packaged backend starts without system Python, native auth pipe, empty session/library, UI resource, bundled FFmpeg"
         )
     finally:
         process.terminate()

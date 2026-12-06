@@ -21,4 +21,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile native shell
-        run: swiftc -O -framework AppKit -framework WebKit -framework Carbon -framework AVFoundation app/macos/Lyapa.swift -o /tmp/lyapa
+        run: swiftc -O -framework AppKit -framework WebKit -framework Carbon -framework AVFoundation -framework Security app/macos/Lyapa.swift -o /tmp/lyapa

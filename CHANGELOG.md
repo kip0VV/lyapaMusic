@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 — 2026-12-06
+
+- Handle header dragging natively before WebKit receives mouse events.
+- Fetch similar tracks from the Yandex catalogue instead of filtering imported likes.
+- Fetch the artist catalogue when the same-artist filter is enabled.
+- Save sign-in in macOS Keychain and restore it automatically; retain it during network failures.
+- Rewrite the README around the product and first use.
+
 ## 0.1.1 — 2026-12-06
 
 - Prepare compact window size and content before presenting it on the global shortcut.

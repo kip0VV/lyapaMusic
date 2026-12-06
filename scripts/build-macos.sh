@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BUILD_PYTHON="${LYAPA_PYTHON:-python3}"
-VERSION="0.1.1"
+VERSION="0.1.2"
 ARCH="$(uname -m)"
 if [[ "$ARCH" != "arm64" ]]; then
   echo "This release targets Apple Silicon (arm64)." >&2
@@ -28,7 +28,7 @@ APP="build/lyapa.app"
 # Build into a fresh staging directory; never copy a user's data directory.
 if [[ -e "$APP" ]]; then mv "$APP" "build/lyapa-previous-$(date +%s).app"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-xcrun swiftc -O -target arm64-apple-macosx14.0 -framework AppKit -framework WebKit -framework Carbon -framework AVFoundation app/macos/Lyapa.swift -o "$APP/Contents/MacOS/lyapa"
+xcrun swiftc -O -target arm64-apple-macosx14.0 -framework AppKit -framework WebKit -framework Carbon -framework AVFoundation -framework Security app/macos/Lyapa.swift -o "$APP/Contents/MacOS/lyapa"
 cp app/macos/Info.plist "$APP/Contents/Info.plist"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 ditto build/backend-dist/lyapa-backend "$APP/Contents/Resources/backend"
