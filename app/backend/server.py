@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Loopback-only Yandex Music auth spike. Tokens never leave this process."""
+
+import json, secrets, threading, time, sys, os, argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+from yandex_music import Client
+from downloads import Downloads, DownloadError
+
+YM_IO = threading.RLock()
+
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+WEB = ROOT / "web" / "index.html"
+DOWNLOADS = Downloads(
+    ffmpeg=str(ROOT / "bin" / "ffmpeg") if getattr(sys, "frozen", False) else None
+)
+KEY = secrets.token_urlsafe(32)
+LOCK = threading.RLock()
+STATE = {"status": "disconnected"}
+CLIENT = None
+GENERATION = 0
+
+
+def clean_error(exc):
+    # Never return exception text: upstream exceptions may contain credentials.
+    name = type(exc).__name__
+    return {
+        "UnauthorizedError": "Яндекс отклонил сессию. Войдите заново.",
+        "NetworkError": "Нет связи с Яндексом. Попробуйте ещё раз.",
+        "TimedOutError": "Яндекс не ответил вовремя.",
+    }.get(name, "Не удалось завершить запрос к Яндексу. Попробуйте снова.")
+
+
+def auth_worker(generation):
+    global CLIENT
+    client = Client()
+
+    def cancelled():
+        with LOCK:
+            return generation != GENERATION
+
+    def on_code(code):
+        url = code.verification_url
+        if urlparse(url).scheme != "https" or urlparse(url).hostname not in {
+            "ya.ru",
+            "id.yandex.ru",
+            "id.yandex.com",
+            "oauth.yandex.ru",
+            "oauth.yandex.com",
+            "passport.yandex.ru",
+            "passport.yandex.com",
+        }:
+            raise ValueError("Unexpected verification host")
+        with LOCK:
+            if not cancelled():
+                STATE.update(
+                    status="waiting",
+                    code=code.user_code,
+                    url=url,
+                    expires_at=time.time() + code.expires_in,
+                )
+
+    try:
+        client.device_auth(
+            on_code=on_code, should_cancel=cancelled, device_name="lyapa", timeout=600
+        )
+        if cancelled():
+            return
+        client.init()
+        account = client.me.account
+        with LOCK:
+            if cancelled():
+                return
+            CLIENT = client
+            STATE.clear()
+            STATE.update(
+                status="connected",
+                account=account.display_name or account.login or "Яндекс Музыка",
+                likes_status="idle",
+                tracks=[],
+            )
+    except Exception as exc:
+        with LOCK:
+            if not cancelled():
+                STATE.clear()
+                STATE.update(status="error", message=clean_error(exc))
+
+
+def import_worker(generation, client):
+    try:
+        likes = client.users_likes_tracks()
+        refs = likes.tracks if likes else []
+        items = []
+        for start in range(0, len(refs), 50):
+            with LOCK:
+                if generation != GENERATION:
+                    return
+            batch = refs[start : start + 50]
+            result = client.tracks([str(t.id) for t in batch])
+            for track in result:
+                if not track:
+                    continue
+                items.append(
+                    {
+                        "providerId": str(track.id),
+                        "title": track.title or "Без названия",
+                        "artist": ", ".join(a.name for a in track.artists)
+                        or "Неизвестный артист",
+                        "url": "https://music.yandex.ru/track/" + str(track.id),
+                        "available": bool(track.available),
+                        "liked": True,
+                        "likedAt": next(
+                            (r.timestamp for r in batch if str(r.id) == str(track.id)),
+                            None,
+                        ),
+                    }
+                )
+            with LOCK:
+                if generation != GENERATION:
+                    return
+                STATE.update(imported=len(items), total=len(refs))
+        with LOCK:
+            if generation == GENERATION:
+                STATE.update(
+                    tracks=items,
+                    likes_status="ready",
+                    imported=len(items),
+                    total=len(refs),
+                )
+    except Exception as exc:
+        with LOCK:
+            if generation == GENERATION:
+                STATE.update(likes_status="error", message=clean_error(exc))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def headers_common(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+
+    def reply(self, value, status=200):
+        data = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.headers_common()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def host_ok(self):
+        return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+    def api_ok(self):
+        origin = self.headers.get("Origin")
+        return (
+            self.host_ok()
+            and secrets.compare_digest(self.headers.get("X-Muzychka-Key", ""), KEY)
+            and (not origin or origin == f"http://127.0.0.1:{self.server.server_port}")
+        )
+
+    def send_media_file(self, path):
+        import mimetypes
+
+        size = path.stat().st_size
+        start = 0
+        end = size - 1
+        value = self.headers.get("Range", "")
+        if value:
+            import re
+
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+            if not match:
+                return self.reply({"error": "Invalid range"}, 416)
+            if match[1]:
+                start = int(match[1])
+                end = min(int(match[2]) if match[2] else end, end)
+            elif match[2]:
+                start = max(0, size - int(match[2]))
+            if start > end or start >= size:
+                return self.reply({"error": "Invalid range"}, 416)
+        self.send_response(206 if value else 200)
+        self.headers_common()
+        self.send_header(
+            "Content-Type",
+            mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        )
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if value:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with path.open("rb") as f:
+                f.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.reply({"error": "Forbidden"}, 403)
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/downloads":
+            if not self.api_ok():
+                return self.reply({"error": "Forbidden"}, 403)
+            return self.reply(
+                {"download": DOWNLOADS.state, "library": DOWNLOADS.library()}
+            )
+        if parsed.path == "/api/media/yandex":
+            if not self.host_ok() or not secrets.compare_digest(
+                parse_qs(parsed.query).get("key", [""])[0], KEY
+            ):
+                return self.reply({"error": "Forbidden"}, 403)
+            if CLIENT is None:
+                return self.reply({"error": "Подключите Яндекс"}, 409)
+            track_id = parse_qs(parsed.query).get("id", [""])[0]
+            if not track_id.isdigit():
+                return self.reply({"error": "Invalid track"}, 400)
+            try:
+                import requests
+
+                with YM_IO:
+                    options = CLIENT.tracks_download_info(track_id)
+                    variants = (
+                        sorted(
+                            [x for x in options if not getattr(x, "gain", False)],
+                            key=lambda x: (x.codec == "mp3", x.bitrate_in_kbps or 0),
+                            reverse=True,
+                        )
+                        or options
+                    )
+                    if not variants:
+                        return self.reply({"error": "Трек недоступен"}, 403)
+                    url = variants[0].get_direct_link()
+                if urlparse(url).scheme != "https":
+                    return self.reply({"error": "Invalid media URL"}, 502)
+                headers = (
+                    {"Range": self.headers["Range"]}
+                    if self.headers.get("Range")
+                    else {}
+                )
+                with requests.get(
+                    url, headers=headers, stream=True, timeout=30
+                ) as media:
+                    if media.status_code not in (200, 206):
+                        return self.reply({"error": "Трек недоступен"}, 502)
+                    self.send_response(media.status_code)
+                    self.headers_common()
+                    for key in (
+                        "Content-Type",
+                        "Content-Length",
+                        "Content-Range",
+                        "Accept-Ranges",
+                    ):
+                        if media.headers.get(key):
+                            self.send_header(key, media.headers[key])
+                    self.end_headers()
+                    for chunk in media.iter_content(65536):
+                        if chunk:
+                            self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:
+                return self.reply({"error": "Воспроизведение недоступно"}, 502)
+            return
+        if parsed.path == "/api/media/local":
+            if not self.host_ok() or not secrets.compare_digest(
+                parse_qs(parsed.query).get("key", [""])[0], KEY
+            ):
+                return self.reply({"error": "Forbidden"}, 403)
+            path = DOWNLOADS.path(parse_qs(parsed.query).get("id", [""])[0])
+            if not path:
+                return self.reply({"error": "Not found"}, 404)
+            return self.send_media_file(path)
+        if parsed.path == "/api/search":
+            if not self.api_ok():
+                return self.reply({"error": "Forbidden"}, 403)
+            params = parse_qs(parsed.query)
+            q = params.get("q", [""])[0][:200]
+            provider = params.get("provider", ["all"])[0]
+            results = []
+            errors = {}
+            if q.strip():
+                from concurrent.futures import ThreadPoolExecutor
+
+                def ym_search():
+                    if CLIENT is None:
+                        return []
+                    with YM_IO:
+                        result = CLIENT.search(q, type_="track")
+                    liked = {t["providerId"] for t in STATE.get("tracks", [])}
+                    return [
+                        {
+                            "provider": "yandex",
+                            "providerId": str(t.id),
+                            "title": t.title,
+                            "artist": ", ".join(a.name for a in t.artists),
+                            "url": "https://music.yandex.ru/track/" + str(t.id),
+                            "liked": str(t.id) in liked,
+                            "available": bool(t.available),
+                        }
+                        for t in (
+                            result.tracks.results if result and result.tracks else []
+                        )
+                    ]
+
+                jobs = {}
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    if provider in ("all", "yandex"):
+                        if CLIENT:
+                            jobs["yandex"] = pool.submit(ym_search)
+                        else:
+                            errors["yandex"] = "Подключите Яндекс"
+                    for name, job in jobs.items():
+                        try:
+                            results.extend(
+                                {**t, "provider": name} for t in job.result()
+                            )
+                        except Exception:
+                            errors[name] = "Не удалось выполнить поиск"
+            return self.reply({"tracks": results, "errors": errors})
+        if not self.host_ok():
+            return self.reply({"error": "Forbidden"}, 403)
+        if self.path == "/":
+            data = (
+                WEB.read_text()
+                .replace(
+                    "/*AUTH_BOOTSTRAP*/", "window.MUZYCHKA_KEY=" + json.dumps(KEY) + ";"
+                )
+                .encode()
+            )
+            self.send_response(200)
+            self.headers_common()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if self.path in ("/app.js", "/app.css"):
+            path = WEB.parent / self.path[1:]
+            self.send_response(200)
+            self.headers_common()
+            self.send_header(
+                "Content-Type",
+                (
+                    "text/javascript; charset=utf-8"
+                    if self.path.endswith(".js")
+                    else "text/css; charset=utf-8"
+                ),
+            )
+            self.end_headers()
+            self.wfile.write(path.read_bytes())
+            return
+        if self.path == "/api/session":
+            if not self.api_ok():
+                return self.reply({"error": "Forbidden"}, 403)
+            with LOCK:
+                return self.reply(STATE)
+        return self.reply({"error": "Not found"}, 404)
+
+    def do_POST(self):
+        global GENERATION, CLIENT
+        if not self.api_ok():
+            return self.reply({"error": "Forbidden"}, 403)
+        if self.path in ("/api/download", "/api/like"):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > 8192:
+                    return self.reply({"error": "Invalid request"}, 400)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError()
+                if self.path == "/api/download":
+                    return self.reply(DOWNLOADS.start(body.get("url")))
+                if self.path == "/api/like":
+                    provider = body.get("provider")
+                    track_id = str(body.get("id", ""))
+                    value = body.get("liked")
+                    if not isinstance(value, bool):
+                        raise ValueError()
+                    if (
+                        provider == "yandex"
+                        and CLIENT is not None
+                        and track_id.isdigit()
+                    ):
+                        with YM_IO:
+                            action = (
+                                CLIENT.users_likes_tracks_add
+                                if value
+                                else CLIENT.users_likes_tracks_remove
+                            )
+                            if not action(track_id):
+                                raise ValueError()
+                            if value:
+                                t = CLIENT.tracks(track_id)[0]
+                                item = {
+                                    "providerId": str(t.id),
+                                    "title": t.title,
+                                    "artist": ", ".join(a.name for a in t.artists),
+                                    "url": "https://music.yandex.ru/track/" + str(t.id),
+                                    "liked": True,
+                                    "likedAt": __import__("datetime")
+                                    .datetime.now(__import__("datetime").timezone.utc)
+                                    .isoformat(),
+                                    "available": bool(t.available),
+                                }
+                                STATE["tracks"] = [item] + [
+                                    x
+                                    for x in STATE.get("tracks", [])
+                                    if x["providerId"] != track_id
+                                ]
+                            else:
+                                STATE["tracks"] = [
+                                    x
+                                    for x in STATE.get("tracks", [])
+                                    if x["providerId"] != track_id
+                                ]
+                            STATE["imported"] = len(STATE["tracks"])
+                    else:
+                        return self.reply({"error": "Подключите сервис"}, 409)
+                    return self.reply({"ok": True, "liked": value})
+                return self.reply({"error": "Not found"}, 404)
+            except DownloadError as exc:
+                return self.reply({"error": str(exc)}, 400)
+            except Exception:
+                return self.reply(
+                    {"error": "Изменение не сохранено. Проверьте подключение."}, 400
+                )
+        if self.headers.get("Content-Length", "0") != "0":
+            return self.reply({"error": "No body expected"}, 400)
+        with LOCK:
+            if self.path == "/api/start":
+                if STATE["status"] in {"starting", "waiting", "connected"}:
+                    return self.reply(STATE)
+                GENERATION += 1
+                CLIENT = None
+                STATE.clear()
+                STATE.update(status="starting")
+                threading.Thread(
+                    target=auth_worker, args=(GENERATION,), daemon=True
+                ).start()
+            elif self.path == "/api/logout":
+                GENERATION += 1
+                CLIENT = None
+                STATE.clear()
+                STATE.update(status="disconnected")
+            elif self.path == "/api/import":
+                if CLIENT is None:
+                    return self.reply({"error": "Сначала войдите"}, 409)
+                if STATE.get("likes_status") != "loading":
+                    STATE.update(likes_status="loading", imported=0)
+                    threading.Thread(
+                        target=import_worker, args=(GENERATION, CLIENT), daemon=True
+                    ).start()
+            else:
+                return self.reply({"error": "Not found"}, 404)
+            return self.reply(STATE)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8768)
+    args = parser.parse_args()
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(
+        json.dumps(
+            {
+                "port": server.server_port,
+                "url": f"http://127.0.0.1:{server.server_port}/",
+            }
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.server_close()

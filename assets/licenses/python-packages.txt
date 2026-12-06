@@ -1,0 +1,50 @@
+altgraph==0.17.5
+License: MIT
+
+certifi==2026.11.20
+License: MPL-2.0
+
+charset-normalizer==3.5.3
+License: MIT
+
+idna==3.21
+License: BSD-3-Clause
+
+imageio-ffmpeg==0.8.2
+License: BSD-2-Clause
+
+macholib==1.16.4
+License: MIT
+
+packaging==26.4
+License: Apache-2.0 OR BSD-2-Clause
+
+pip==25.0.1
+License: MIT
+
+pyinstaller==6.22.3
+License: GPLv2-or-later with a special exception which allows to use PyInstaller to build and distribute non-free programs (including commercial ones)
+
+pyinstaller-hooks-contrib==2026.10
+License: See upstream
+
+PySocks==1.7.1
+License: BSD
+
+requests==2.34.2
+License: Apache-2.0
+
+setuptools==84.2.1
+License: MIT
+
+typing_extensions==4.16.0
+License: PSF-2.0
+
+urllib3==2.8.0
+License: MIT
+
+yandex-music==3.2.3
+License: LGPL-3.0-only
+
+yt-dlp==2026.12.06
+License: Unlicense

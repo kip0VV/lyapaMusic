@@ -1,0 +1,25 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.dmg
+*.zip
+*.log
+.env
+.env.*
+!.env.example
+*token*.json
+*session*.json
+library.json
+Резервные копии/
+Tracks/
+*.mp3
+*.m4a
+*.flac
+*.wav
+*.ogg
+*.opus
+*.aiff

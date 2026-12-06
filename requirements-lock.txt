@@ -1,0 +1,16 @@
+altgraph==0.17.5
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.21
+imageio-ffmpeg==0.8.2
+macholib==1.16.4
+packaging==26.4
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+PySocks==1.7.1
+requests==2.34.2
+setuptools==84.2.1
+typing_extensions==4.16.0
+urllib3==2.8.0
+yandex-music==3.2.3
+yt-dlp==2026.12.6

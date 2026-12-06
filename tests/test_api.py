@@ -1,0 +1,126 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace as N
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+
+
+class FakeClient:
+    def __init__(self):
+        self.actions = []
+
+    def search(self, q, type_):
+        return N(
+            tracks=N(
+                results=[
+                    N(id=123, title="Song", artists=[N(name="Artist")], available=True)
+                ]
+            )
+        )
+
+    def users_likes_tracks_add(self, id):
+        self.actions.append(("add", id))
+        return True
+
+    def users_likes_tracks_remove(self, id):
+        self.actions.append(("remove", id))
+        return True
+
+    def tracks(self, id):
+        return [N(id=123, title="Song", artists=[N(name="Artist")], available=True)]
+
+
+class APITests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        with patch("pathlib.Path.home", return_value=self.root):
+            spec = importlib.util.spec_from_file_location(
+                "lyapa_test_server", Path(__file__).parents[1] / "app/backend/server.py"
+            )
+            self.module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.module)
+        m = self.module
+        m.CLIENT = FakeClient()
+        m.STATE.update(status="connected", tracks=[], imported=0)
+        m.DOWNLOADS.folder.mkdir(parents=True)
+        (m.DOWNLOADS.folder / "sample.mp3").write_bytes(b"0123456789")
+        m.DOWNLOADS.entries["sample"] = {"id": "sample", "filename": "sample.mp3"}
+        self.server = m.ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:" + str(self.server.server_port)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp.cleanup()
+
+    def request(self, path, body=None, headers=None):
+        return urllib.request.urlopen(
+            urllib.request.Request(
+                self.url + path,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={
+                    "X-Muzychka-Key": self.module.KEY,
+                    "Content-Type": "application/json",
+                    **(headers or {}),
+                },
+            )
+        )
+
+    def test_search_and_single_like(self):
+        self.assertEqual(
+            json.load(self.request("/api/search?q=song&provider=all"))["tracks"][0][
+                "title"
+            ],
+            "Song",
+        )
+        for value in (True, False):
+            self.assertTrue(
+                json.load(
+                    self.request(
+                        "/api/like", {"provider": "yandex", "id": "123", "liked": value}
+                    )
+                )["ok"]
+            )
+        self.assertEqual(
+            self.module.CLIENT.actions, [("add", "123"), ("remove", "123")]
+        )
+
+    def test_origin_guard(self):
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("/api/session", headers={"Origin": "https://example.invalid"})
+        self.assertEqual(error.exception.code, 403)
+
+    def test_local_media_ranges(self):
+        response = self.request(
+            "/api/media/local?id=sample&key=" + self.module.KEY,
+            headers={"Range": "bytes=2-5"},
+        )
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.read(), b"2345")
+
+    def test_bad_download_link(self):
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request("/api/download", {"url": "https://example.invalid/a"})
+        self.assertEqual(error.exception.code, 400)
+
+    def test_no_bulk_mutation_endpoint(self):
+        self.assertNotIn("cleanup_worker", vars(self.module))
+        self.assertNotIn("restoration", vars(self.module))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.request("/api/bulk-delete", {})
+
+    def test_no_credentials_in_session(self):
+        data = json.load(self.request("/api/session"))
+        for key in ("access_token", "refresh_token", "device_code"):
+            self.assertNotIn(key, data)
+
+
+if __name__ == "__main__":
+    unittest.main()

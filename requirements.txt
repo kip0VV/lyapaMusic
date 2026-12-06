@@ -1,0 +1,2 @@
+yandex-music==3.2.3
+yt-dlp==2026.12.6
